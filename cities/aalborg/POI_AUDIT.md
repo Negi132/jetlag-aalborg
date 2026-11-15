@@ -1,6 +1,6 @@
 # Aalborg POI bundle audit
 
-- Checked: `2026-11-08T10:16:58Z` · data last changed: `2026-11-01T10:37:08Z`
+- Checked: `2026-11-15T10:51:06Z` · data last changed: `2026-11-15T10:51:06Z`
 - Source: OpenStreetMap Denmark extract from Geofabrik + the project's authoritative local fallbacks
 - License: OpenStreetMap data © OpenStreetMap contributors, ODbL 1.0
 - Scope: representative points inside the Hide + Seek play-area snapshot; the commercial-airport point is the passenger terminal rather than the aerodrome centroid
@@ -49,7 +49,7 @@ _None in the play area._
 
 ### Museum (10)
 
-Aalborg Forsvars- og Garnisonsmuseum, Aalborg Historiske Museum, Aalborg Søfarts- og Marinemuseum, Gråbrødrekloster Museum, Kunsten, Lindholm Høje Museet, Pibemagerhuset, Raschgaarden, Utzon Center, Vandteknisk Museum
+Aalborg Forsvars- og Garnisonsmuseum, Aalborg Historiske Museum, Aalborg Søfarts- og Marinemuseum, Gråbrødrekloster Museet, Kunsten, Lindholm Høje Museet, Pibemagerhuset, Raschgaarden, Utzon Center, Vandteknisk Museum
 
 ### Movie theater (3)
 
