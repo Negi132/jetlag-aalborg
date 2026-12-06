@@ -24,6 +24,9 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       zone_refresh: ${{ steps.zone_snapshot.outcome }}
+      gtfs_refresh: ${{ steps.gtfs.outcome }}
+      osm_refresh: ${{ steps.osm.outcome }}
+      cities: ${{ steps.cities.outputs.list }}
       health: ${{ steps.health.outcome }}
       health_report: ${{ steps.health_report.outputs.report }}
     env:
@@ -92,16 +95,31 @@ jobs:
         if: steps.mode.outputs.regen == 'true' && steps.zone_snapshot.outcome == 'failure'
         run: echo "::warning::A zone refresh failed or timed out. Continuing with the last committed zone/play-area snapshot; the browser still has its live WFS and built-in fallback."
 
+      # A timetable we cannot download is not a reason to stop shipping the
+      # site: the committed bundles are still good. Like the zone step, this
+      # fails soft and the report job raises it.
+      #
+      # --retry alone does NOT cover a refused or dropped connection, which is
+      # exactly how runs #22 and #23 died ("curl: (7) Failed to connect ...
+      # after 887 ms", with the three retries never used). --retry-all-errors
+      # is what makes those attempts actually happen.
       - name: Download current Rejseplanen GTFS
+        id: gtfs
         if: steps.mode.outputs.regen == 'true'
+        continue-on-error: true
         run: |
-          curl --fail --location --retry 3 --retry-delay 5 \
+          curl --fail --location --retry 5 --retry-delay 8 --retry-all-errors \
+            --connect-timeout 30 --max-time 300 \
             https://www.rejseplanen.info/labs/GTFS.zip \
             --output GTFS.zip
           unzip -t GTFS.zip >/dev/null
 
+      - name: Warn if the timetable download was unavailable
+        if: steps.mode.outputs.regen == 'true' && steps.gtfs.outcome == 'failure'
+        run: echo "::warning::Rejseplanen did not answer. Keeping the last committed bus-route and transit bundles; the health check still watches their age."
+
       - name: Regenerate bus routes
-        if: steps.mode.outputs.regen == 'true'
+        if: steps.mode.outputs.regen == 'true' && steps.gtfs.outcome == 'success'
         shell: bash
         run: |
           for city in ${{ steps.cities.outputs.list }}; do
@@ -111,7 +129,7 @@ jobs:
           done
 
       - name: Regenerate train lines and transit stops
-        if: steps.mode.outputs.regen == 'true'
+        if: steps.mode.outputs.regen == 'true' && steps.gtfs.outcome == 'success'
         shell: bash
         run: |
           for city in ${{ steps.cities.outputs.list }}; do
@@ -120,20 +138,30 @@ jobs:
             echo "::endgroup::"
           done
 
+      # This is the download that killed runs #22 and #23. It now retries
+      # connection failures too, allows a generous window for ~500 MB, and
+      # fails soft so one bad Sunday at Geofabrik cannot block the deploy.
       - name: Download current Denmark OpenStreetMap extract
+        id: osm
         if: steps.mode.outputs.regen == 'true'
+        continue-on-error: true
         run: |
-          curl --fail --location --retry 3 --retry-delay 8 \
+          curl --fail --location --retry 5 --retry-delay 8 --retry-all-errors \
+            --connect-timeout 30 --max-time 1800 \
             https://download.geofabrik.de/europe/denmark-latest.osm.pbf \
             --output denmark-latest.osm.pbf
           osmium fileinfo denmark-latest.osm.pbf >/dev/null
+
+      - name: Warn if the OpenStreetMap extract was unavailable
+        if: steps.mode.outputs.regen == 'true' && steps.osm.outcome == 'failure'
+        run: echo "::warning::Geofabrik did not answer. Keeping the last committed POI and water bundles; the health check still watches their age."
 
       # Per city: cut a padded extract around it (bounds.search in city.json).
       # The smart strategy keeps multipolygon relations reference-complete,
       # which matters for parks and other area POIs near the edge of the game
       # area. Then keep only POI-relevant and water objects.
       - name: Extract each city's POI and water OpenStreetMap objects
-        if: steps.mode.outputs.regen == 'true'
+        if: steps.mode.outputs.regen == 'true' && steps.osm.outcome == 'success'
         shell: bash
         run: |
           for city in ${{ steps.cities.outputs.list }}; do
@@ -156,7 +184,7 @@ jobs:
           done
 
       - name: Regenerate Matching POIs
-        if: steps.mode.outputs.regen == 'true'
+        if: steps.mode.outputs.regen == 'true' && steps.osm.outcome == 'success'
         shell: bash
         run: |
           for city in ${{ steps.cities.outputs.list }}; do
@@ -166,7 +194,7 @@ jobs:
           done
 
       - name: Regenerate coastline and water geometry
-        if: steps.mode.outputs.regen == 'true'
+        if: steps.mode.outputs.regen == 'true' && steps.osm.outcome == 'success'
         shell: bash
         run: |
           for city in ${{ steps.cities.outputs.list }}; do
@@ -277,16 +305,62 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v5
 
+      # Pages reports the deployment done before the CDN everywhere serves it,
+      # so this waits rather than trusting that. Three things the old version
+      # got wrong, all of which this run hit:
+      #
+      #  * `curl | grep -q` under `pipefail`: grep -q exits the moment it
+      #    matches, curl then dies writing to a closed pipe (exit 23) and the
+      #    whole condition reads as failure even though the content was right.
+      #    Run #21 shows it — "curl: (23) Failure writing output to
+      #    destination", passing only on the retry. Downloading to a file and
+      #    grepping the file removes the race.
+      #  * No -L, so a redirect counted as a miss.
+      #  * No diagnostics: a failure said only "did not serve the map", which
+      #    is why today's run needed the artifact dug out by hand. It now
+      #    prints the status and size of each attempt, and dumps what it
+      #    actually got before giving up.
       - name: Check the live site
         shell: bash
         run: |
           url="${{ steps.deployment.outputs.page_url }}"
-          for attempt in 1 2 3 4 5 6; do
-            if curl -fsS "$url" | grep -q 'boot.js?v=' && curl -fsS "${url%/}/cities/aalborg/city.json" | grep -q '"id"'; then
-              echo "Live: $url"; exit 0
+          root="${url%/}"
+          cities="${{ needs.build.outputs.cities }}"
+          [ -n "$cities" ] || cities="aalborg"
+
+          # Prints the status code, or 000 if the request never completed.
+          # Deletes the target first: curl leaves the old file untouched when
+          # it cannot connect, so without this a later attempt would be judged
+          # on, and the failure dump would show, an earlier attempt's body.
+          fetch() {
+            rm -f "$2"
+            curl -sS -L --connect-timeout 15 --max-time 60 \
+              -o "$2" -w '%{http_code}' "$1" || true
+          }
+
+          attempts=12
+          for attempt in $(seq 1 $attempts); do
+            ok=true
+            page_code=$(fetch "$url" page.html)
+            [ "$page_code" = "200" ] && grep -q 'boot\.js?v=' page.html || ok=false
+            detail="page HTTP $page_code, $(stat -c %s page.html 2>/dev/null || echo 0) bytes"
+
+            for city in $cities; do
+              code=$(fetch "$root/cities/$city/city.json" "city-$city.json")
+              [ "$code" = "200" ] && grep -q '"id"' "city-$city.json" || ok=false
+              detail="$detail; $city HTTP $code"
+            done
+
+            if [ "$ok" = true ]; then
+              echo "Live after $attempt attempt(s): $url"
+              exit 0
             fi
-            sleep 10
+            echo "attempt $attempt/$attempts: $detail"
+            sleep 15
           done
+
+          echo "--- what the site actually served (first 40 lines) ---"
+          head -40 page.html || true
           echo "::error::$url did not serve the map after deploying"
           exit 1
 
@@ -314,6 +388,8 @@ jobs:
           BUILD: ${{ needs.build.result }}
           DEPLOY: ${{ needs.deploy.result }}
           ZONES: ${{ needs.build.outputs.zone_refresh }}
+          GTFS: ${{ needs.build.outputs.gtfs_refresh }}
+          OSM: ${{ needs.build.outputs.osm_refresh }}
           HEALTH: ${{ needs.build.outputs.health }}
           REPORT: ${{ needs.build.outputs.health_report }}
         run: |
@@ -323,6 +399,10 @@ jobs:
           [ "$BUILD" = "success" ] || problems+="- Refresh/build job: **$BUILD**. Data was not updated; see the run log."$'\n'
           [ "$DEPLOY" = "success" ] || problems+="- Deploy job: **$DEPLOY**. The live site was not updated."$'\n'
           [ "$ZONES" != "failure" ] || problems+="- A city's zone refresh failed; its last zone snapshot was kept (see the run log)."$'\n'
+          # These now degrade instead of stopping the deploy, so the issue is
+          # the only thing that will tell you the data is going stale.
+          [ "$GTFS" != "failure" ] || problems+="- The Rejseplanen timetable download failed; the last committed bus-route and transit bundles were kept."$'\n'
+          [ "$OSM" != "failure" ] || problems+="- The Geofabrik OpenStreetMap extract download failed; the last committed POI and water bundles were kept."$'\n'
           [ "$HEALTH" != "failure" ] || problems+="- The health check found problems (table below)."$'\n'
 
           gh label create "$label" --color B60205 --description "Weekly map-data refresh problems" 2>/dev/null || true
