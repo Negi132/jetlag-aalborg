@@ -239,7 +239,15 @@ def check_services(report: Report):
         def head(url=url):
             status, ctype, _ = fetch(url, method='HEAD')
             return status == 200, f'HTTP {status}'
-        report.attempt(f'Data source: {name}', head)
+        # Build-time sources only: the browser never calls these, and when one
+        # will not answer the refresh keeps the last committed bundles and the
+        # site stays up, so tonight's outage is not worth failing over. Real
+        # staleness is caught by the freshness checks instead, whose checkedAt
+        # moves only on a successful rebuild: one missed Sunday is inside the
+        # 8-day limit, two in a row are not, and that is the signal worth an
+        # issue. Without this a dark hour at Geofabrik failed the whole run
+        # (#29) even though the deploy had already succeeded.
+        report.attempt(f'Data source: {name}', head, soft=True)
     for name, url, soft in live_services():
         def get(url=url):
             status, ctype, body = fetch(url)

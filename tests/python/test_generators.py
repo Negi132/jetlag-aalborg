@@ -437,6 +437,28 @@ class HealthCheckTest(unittest.TestCase):
         self.assertTrue(any('zone WFS' in name and is_soft for name, is_soft in soft.items()))
         self.assertFalse(soft['ntfy.sh relay (shared maps)'])
 
+    def test_an_unreachable_build_time_source_warns_rather_than_fails(self):
+        # Run #29: Geofabrik was unreachable, the refresh kept the last bundles,
+        # the deploy succeeded and was verified -- and the run still went red.
+        report = health_check.Report()
+        dead = health_check.urllib.error.URLError(OSError(101, 'Network is unreachable'))
+
+        def fake_urlopen(req, timeout=None):
+            raise dead
+
+        with unittest.mock.patch.object(health_check.urllib.request, 'urlopen', fake_urlopen), \
+             unittest.mock.patch.object(health_check.time, 'sleep', lambda s: None):
+            health_check.check_services(report)
+
+        sources = [r for r in report.rows if r[0].startswith('Data source:')]
+        self.assertTrue(sources, 'expected the build-time source probes')
+        self.assertTrue(all(r[3] for r in sources), 'build-time sources must be soft')
+        # None of them may fail the run; the relay, failed here too, still must.
+        self.assertFalse([r for r in report.problems if r[0].startswith('Data source:')])
+        self.assertTrue([r for r in report.warnings if 'Geofabrik' in r[0]])
+        self.assertTrue([r for r in report.problems if 'relay' in r[0]],
+                        'the relay is a live feature, not a build-time source')
+
     def test_a_warning_does_not_fail_the_run(self):
         report = health_check.Report()
         report.add('Live service: a zone WFS', False, 'URLError: timed out', soft=True)

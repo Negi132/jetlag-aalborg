@@ -395,21 +395,31 @@ jobs:
         run: |
           title="Weekly map-data refresh needs attention"
           label="map-data-health"
+          # problems fail the run and raise an issue. notes are recorded next to
+          # them when there is an issue to write, but never raise one by
+          # themselves: an upstream that would not answer tonight is not a
+          # failure, because the refresh keeps the last committed bundles and
+          # the deploy still goes out. If it keeps happening the bundles stop
+          # being rebuilt and the health check's freshness limit turns red on
+          # its own after 8 days, which is the signal actually worth an issue.
+          # Counting them as problems meant run #29 went red for a dark hour at
+          # Geofabrik, long after the live site had deployed and been verified.
           problems=""
+          notes=""
           [ "$BUILD" = "success" ] || problems+="- Refresh/build job: **$BUILD**. Data was not updated; see the run log."$'\n'
           [ "$DEPLOY" = "success" ] || problems+="- Deploy job: **$DEPLOY**. The live site was not updated."$'\n'
-          [ "$ZONES" != "failure" ] || problems+="- A city's zone refresh failed; its last zone snapshot was kept (see the run log)."$'\n'
-          # These now degrade instead of stopping the deploy, so the issue is
-          # the only thing that will tell you the data is going stale.
-          [ "$GTFS" != "failure" ] || problems+="- The Rejseplanen timetable download failed; the last committed bus-route and transit bundles were kept."$'\n'
-          [ "$OSM" != "failure" ] || problems+="- The Geofabrik OpenStreetMap extract download failed; the last committed POI and water bundles were kept."$'\n'
           [ "$HEALTH" != "failure" ] || problems+="- The health check found problems (table below)."$'\n'
+          [ "$ZONES" != "failure" ] || notes+="- A city's zone refresh was unavailable; its last zone snapshot was kept."$'\n'
+          [ "$GTFS" != "failure" ] || notes+="- The Rejseplanen timetable download was unavailable; the last committed bus-route and transit bundles were kept."$'\n'
+          [ "$OSM" != "failure" ] || notes+="- The Geofabrik OpenStreetMap extract was unavailable; the last committed POI and water bundles were kept."$'\n'
 
           gh label create "$label" --color B60205 --description "Weekly map-data refresh problems" 2>/dev/null || true
           issue=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
 
           if [ -n "$problems" ]; then
-            body="The weekly refresh on $(date -u +%Y-%m-%d) needs attention: $RUN_URL"$'\n\n'"$problems"$'\n'"$REPORT"
+            body="The weekly refresh on $(date -u +%Y-%m-%d) needs attention: $RUN_URL"$'\n\n'"$problems"
+            [ -z "$notes" ] || body+=$'\n'"The run also degraded gracefully, which on its own would not have raised this:"$'\n'"$notes"
+            body+=$'\n'"$REPORT"
             if [ -n "$issue" ]; then
               gh issue comment "$issue" --body "$body"
             else
@@ -418,7 +428,18 @@ jobs:
             echo "::error::Problems found; see the '$title' issue."
             exit 1
           fi
-          if [ -n "$issue" ]; then
-            gh issue close "$issue" --comment "All good again in $RUN_URL."
+
+          if [ -n "$notes" ]; then
+            # Visible in the run log and the job summary, but the run stays green.
+            while IFS= read -r note; do
+              [ -z "$note" ] || echo "::warning::${note#- }"
+            done <<<"$notes"
+            { echo "### The refresh degraded, but the site is fine"; echo; printf '%s\n' "$notes"; } >>"$GITHUB_STEP_SUMMARY"
           fi
-          echo "Everything is healthy."
+
+          if [ -n "$issue" ]; then
+            closing="All good again in $RUN_URL."
+            [ -z "$notes" ] || closing="No problems left as of $RUN_URL, though an upstream was unavailable:"$'\n'"$notes"
+            gh issue close "$issue" --comment "$closing"
+          fi
+          echo "Everything the game depends on is healthy."
