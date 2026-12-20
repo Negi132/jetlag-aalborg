@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -369,6 +370,86 @@ class HealthCheckTest(unittest.TestCase):
         report.attempt('boom', lambda: 1 / 0)
         self.assertEqual(len(report.problems), 1)
         self.assertIn('ZeroDivisionError', report.markdown())
+
+    # --- run #27 (2026-12-20): one timed-out probe failed the whole refresh ---
+
+    def _fetch_with(self, answers, budget=health_check.RETRY_BUDGET):
+        """Run fetch() against a scripted sequence of outcomes; returns (result, calls)."""
+        health_check._retry_budget_left = budget
+        calls = []
+
+        class Res:
+            status = 200
+            headers = {'Content-Type': 'text/xml'}
+            def read(self): return b'<WFS_Capabilities>' + b' ' * 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req.full_url)
+            outcome = answers[len(calls) - 1]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return Res()
+
+        with unittest.mock.patch.object(health_check.urllib.request, 'urlopen', fake_urlopen), \
+             unittest.mock.patch.object(health_check.time, 'sleep', lambda s: None):
+            try:
+                return health_check.fetch('https://example.test/wfs'), calls
+            except Exception as exc:
+                return exc, calls
+
+    def test_a_timed_out_probe_is_retried_and_then_succeeds(self):
+        # Exactly run #27: KortInfo timed out once, having answered the
+        # zone-snapshot step minutes earlier.
+        timeout = health_check.urllib.error.URLError(TimeoutError('timed out'))
+        result, calls = self._fetch_with([timeout, timeout, 'ok'])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(result[0], 200)
+
+    def test_a_probe_that_keeps_timing_out_still_fails(self):
+        timeout = health_check.urllib.error.URLError(TimeoutError('timed out'))
+        result, calls = self._fetch_with([timeout] * health_check.ATTEMPTS)
+        self.assertEqual(len(calls), health_check.ATTEMPTS)
+        self.assertIsInstance(result, health_check.urllib.error.URLError)
+
+    def test_a_404_is_not_retried(self):
+        gone = health_check.urllib.error.HTTPError('u', 404, 'Not Found', {}, None)
+        result, calls = self._fetch_with([gone, 'ok', 'ok'])
+        self.assertEqual(len(calls), 1, 'a 404 will not change; retrying it only wastes the run')
+        self.assertIsInstance(result, health_check.urllib.error.HTTPError)
+
+    def test_a_server_error_is_retried(self):
+        boom = health_check.urllib.error.HTTPError('u', 503, 'Unavailable', {}, None)
+        result, calls = self._fetch_with([boom, 'ok', 'ok'])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result[0], 200)
+
+    def test_retrying_stops_once_the_shared_budget_is_spent(self):
+        # A total outage must not retry seventeen probes into a job timeout.
+        timeout = health_check.urllib.error.URLError(TimeoutError('timed out'))
+        result, calls = self._fetch_with([timeout] * 3, budget=0)
+        self.assertEqual(len(calls), 1, 'with no budget left, fail on the first attempt')
+        self.assertIsInstance(result, health_check.urllib.error.URLError)
+
+    def test_the_zone_wfs_is_a_warning_but_the_relay_is_not(self):
+        soft = {name: soft for name, _url, soft in health_check.live_services()}
+        self.assertTrue(any('zone WFS' in name and is_soft for name, is_soft in soft.items()))
+        self.assertFalse(soft['ntfy.sh relay (shared maps)'])
+
+    def test_a_warning_does_not_fail_the_run(self):
+        report = health_check.Report()
+        report.add('Live service: a zone WFS', False, 'URLError: timed out', soft=True)
+        report.add('Fresh data: something', True, 'checked today')
+        self.assertEqual(report.problems, [])          # exit code stays 0
+        self.assertEqual(len(report.warnings), 1)      # but it is still on the record
+        self.assertIn('⚠️', report.markdown())
+
+    def test_a_hard_failure_still_fails_the_run(self):
+        report = health_check.Report()
+        report.add('Basemap: tiles', False, 'placeholder image', soft=False)
+        self.assertEqual(len(report.problems), 1)
+        self.assertIn('❌', report.markdown())
 
 
 if __name__ == '__main__':
