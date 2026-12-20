@@ -1,6 +1,6 @@
 # Aalborg hydro snapshot audit
 
-- Generated: `2026-12-20T10:32:21.307601+00:00`
+- Generated: `2026-12-20T20:50:06.163655+00:00`
 - Formal OSM coastline pieces used as source: **22**
 - Generalized northern shoreline pieces: **2**
 - Generalized southern shoreline pieces: **2**

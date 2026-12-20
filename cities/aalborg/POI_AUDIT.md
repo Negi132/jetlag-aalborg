@@ -1,6 +1,6 @@
 # Aalborg POI bundle audit
 
-- Checked: `2026-12-20T10:32:20Z` · data last changed: `2026-12-06T11:59:04Z`
+- Checked: `2026-12-20T20:50:05Z` · data last changed: `2026-12-06T11:59:04Z`
 - Source: OpenStreetMap Denmark extract from Geofabrik + the project's authoritative local fallbacks
 - License: OpenStreetMap data © OpenStreetMap contributors, ODbL 1.0
 - Scope: representative points inside the Hide + Seek play-area snapshot; the commercial-airport point is the passenger terminal rather than the aerodrome centroid
