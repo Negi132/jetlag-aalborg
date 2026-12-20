@@ -1,6 +1,6 @@
 # Aalborg transit bundle audit
 
-- Checked: `2026-12-20T20:49:18Z` · data last changed: `2026-12-20T09:18:37Z`
+- Checked: `2026-12-20T20:55:02Z` · data last changed: `2026-12-20T09:18:37Z`
 - GTFS validity: `2026-12-14` → `2027-03-10`
 - Source: Rejseplanen static GTFS
 
